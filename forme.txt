@@ -5,15 +5,15 @@
 │   ├── main.lua.bak         # в .gitignore (создаётся локально у клиента)
 │   └── main.sha256          # в .gitignore (тоже локально)
 ├── src/                     # исходники контента
-│   ├── util.lua
-│   ├── config.lua
-│   ├── ui.lua
+│   ├── util.lua будет реализавногг 
+│   ├── config.lua будет 
+│   ├── ui.lua будет 
 │   ├── features/
-│   │   ├── aimbot.lua
-│   │   └── esp.lua
+│   │   ├── aimbot.lua не будет 
+│   │   └── esp.lua не будет 
 │   └── bootstrap.lua        # последним: связывает модули
-├── manifest.json            # в корне main-ветки
-├── build.lua                # склейка src/* -> loader/main.lua + пересчёт sha256
+├── manifest.json будет            # в корне main-ветки
+├── build.lua   будет  хз зачем             # склейка src/* -> loader/main.lua + пересчёт sha256
 ├── .gitignore
 ├── LICENSE
 └── README.md
