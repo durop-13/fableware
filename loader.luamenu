@@ -1,0 +1,537 @@
+--[[
+    loader.luamenu
+    Exechack menustate updater for one client-side Lua file.
+    Hardened: URL pinning, fetch watchdog, .bak rollback,
+    menu fallback, cross-run re-entry guard.
+]]
+
+local CONFIG = {
+    directory   = "loader",
+    scriptPath  = "loader/main.lua",
+    hashPath    = "loader/main.sha256",
+    backupPath  = "loader/main.lua.bak",
+    manifestUrl = "https://raw.githubusercontent.com/USER/REPO/main/manifest.json",
+    urlPrefix   = "https://raw.githubusercontent.com/USER/REPO/", -- (б) единственное разрешённое место загрузки
+    menuName    = "Loader"
+}
+
+local state = {
+    checked          = false,
+    checkInFlight    = false,
+    updateInProgress = false,
+    pendingManifest  = nil
+}
+
+-- -----------------------------------------------------------------------------
+-- Helpers
+-- -----------------------------------------------------------------------------
+
+local function log(message)
+    print("[Loader] " .. tostring(message))
+end
+
+local function getApi(name)
+    if type(_G) ~= "table" then return nil end
+    return rawget(_G, "exec_" .. name) or rawget(_G, name)
+end
+
+local function apiCall(name, ...)
+    local fn = getApi(name)
+    if type(fn) ~= "function" then
+        return false, "API function not found: " .. name
+    end
+
+    local results = { pcall(fn, ...) }
+    if not results[1] then
+        return false, tostring(results[2])
+    end
+
+    return true, results[2], results[3], results[4], results[5]
+end
+
+local function notify(message)
+    local fn = getApi("notification")
+    if type(fn) == "function" then
+        pcall(fn, tostring(message))
+    end
+end
+
+local function trim(value)
+    return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function normalizeCode(source)
+    source = source:gsub("\r\n", "\n")
+    source = source:gsub("\r", "\n")
+    return source
+end
+
+local function readFile(path)
+    local ok, value = apiCall("Read", path)
+    if ok and type(value) == "string" then
+        return value
+    end
+    return nil
+end
+
+local function fileExists(path)
+    local ok, value = apiCall("Exists", path)
+    if not ok then return false end
+    if type(value) == "boolean" then return value end
+    if type(value) == "number" then return value ~= 0 end
+    return value ~= nil
+end
+
+local function writeFile(path, contents)
+    local ok, err = apiCall("Write", path, contents)
+    if not ok then return false, err end
+
+    local saved = readFile(path)
+    if saved ~= contents then
+        return false, "Write verification failed for " .. path
+    end
+    return true
+end
+
+-- (д) восстановление main.lua из резервной копии
+local function restoreBackup()
+    local bak = readFile(CONFIG.backupPath)
+    if type(bak) ~= "string" then return false end
+    return writeFile(CONFIG.scriptPath, bak)
+end
+
+local function runLocal(reason)
+    local source = readFile(CONFIG.scriptPath)
+    if type(source) ~= "string" then
+        log("No local script to run" .. (reason and (" (" .. reason .. ")") or ""))
+        return false
+    end
+
+    source = normalizeCode(source)
+    local ok, err = apiCall("runtoclientside", source)
+    if not ok then
+        log("Could not start local script: " .. tostring(err))
+        notify("Loader: не удалось запустить локальный файл")
+        return false
+    end
+
+    log("Started local script" .. (reason and (" — " .. reason) or ""))
+    return true
+end
+
+-- -----------------------------------------------------------------------------
+-- Pure-Lua SHA-256 (bit/bit32 fast-path + arithmetic fallback)
+-- -----------------------------------------------------------------------------
+
+local U32 = 4294967296
+local floor = math.floor
+
+local bitLib = (type(bit) == "table" and type(bit.band) == "function") and bit
+    or (type(bit32) == "table" and type(bit32.band) == "function") and bit32
+    or nil
+
+local function u32(value)
+    return value % U32
+end
+
+local band, bxor, bnot, rshift, ror, add32
+
+if bitLib then
+    local b_band, b_bxor, b_bnot = bitLib.band, bitLib.bxor, bitLib.bnot
+    local b_rshift, b_ror = bitLib.rshift, bitLib.ror or bitLib.rrotate
+
+    band = function(a, b) return u32(b_band(a, b)) end
+    bxor = function(a, b) return u32(b_bxor(a, b)) end
+    bnot = function(a) return u32(b_bnot(a)) end
+    rshift = function(a, n) return u32(b_rshift(a, n)) end
+    ror = function(a, n)
+        if b_ror then
+            return u32(b_ror(a, n))
+        end
+        a = u32(a)
+        local low = a % (2 ^ n)
+        return u32(rshift(a, n) + low * (2 ^ (32 - n)))
+    end
+else
+    local function bitOp2(a, b, isXor)
+        a, b = u32(a), u32(b)
+        local res, place = 0, 1
+        for _ = 1, 32 do
+            local abit = a % 2
+            local bbit = b % 2
+            if isXor then
+                if abit ~= bbit then res = res + place end
+            else
+                if abit == 1 and bbit == 1 then res = res + place end
+            end
+            a = floor(a / 2)
+            b = floor(b / 2)
+            place = place * 2
+        end
+        return res
+    end
+
+    band = function(a, b) return bitOp2(a, b, false) end
+    bxor = function(a, b) return bitOp2(a, b, true) end
+    bnot = function(a) return 4294967295 - u32(a) end
+    rshift = function(a, n) return floor(u32(a) / (2 ^ n)) end
+    ror = function(a, n)
+        a = u32(a)
+        local low = a % (2 ^ n)
+        return u32(rshift(a, n) + low * (2 ^ (32 - n)))
+    end
+end
+
+add32 = function(a, b, c, d, e)
+    local sum = a + (b or 0) + (c or 0) + (d or 0) + (e or 0)
+    return sum % U32
+end
+
+local SHA256_K = {
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5,
+    0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3,
+    0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC,
+    0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7,
+    0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13,
+    0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3,
+    0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5,
+    0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208,
+    0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2
+}
+
+local char, byte, format, rep = string.char, string.byte, string.format, string.rep
+
+local function toU32BE(value)
+    return char(
+        floor(value / 16777216) % 256,
+        floor(value / 65536) % 256,
+        floor(value / 256) % 256,
+        value % 256
+    )
+end
+
+local function sha256(message)
+    local len = #message
+    local bitLength = len * 8
+    local highBits = floor(bitLength / U32)
+    local lowBits = bitLength % U32
+
+    local zeroCount = (55 - len) % 64
+    local padded = message .. char(0x80)
+        .. rep("\0", zeroCount)
+        .. toU32BE(highBits)
+        .. toU32BE(lowBits)
+
+    local h0, h1, h2, h3 = 0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A
+    local h4, h5, h6, h7 = 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19
+    local w = {}
+
+    for offset = 1, #padded, 64 do
+        for i = 0, 15 do
+            local p = offset + i * 4
+            local b1, b2, b3, b4 = byte(padded, p, p + 3)
+            w[i + 1] = b1 * 16777216 + b2 * 65536 + b3 * 256 + b4
+        end
+
+        for i = 17, 64 do
+            local x = w[i - 15]
+            local y = w[i - 2]
+            local s0 = bxor(bxor(ror(x, 7), ror(x, 18)), rshift(x, 3))
+            local s1 = bxor(bxor(ror(y, 17), ror(y, 19)), rshift(y, 10))
+            w[i] = add32(w[i - 16], s0, w[i - 7], s1)
+        end
+
+        local a, b, c, d, e, f, g, h = h0, h1, h2, h3, h4, h5, h6, h7
+
+        for i = 1, 64 do
+            local sum1 = bxor(bxor(ror(e, 6), ror(e, 11)), ror(e, 25))
+            local choose = bxor(band(e, f), band(bnot(e), g))
+            local temp1 = add32(h, sum1, choose, SHA256_K[i], w[i])
+
+            local sum0 = bxor(bxor(ror(a, 2), ror(a, 13)), ror(a, 22))
+            local majority = bxor(bxor(band(a, b), band(a, c)), band(b, c))
+            local temp2 = add32(sum0, majority)
+
+            h, g, f, e = g, f, e, add32(d, temp1)
+            d, c, b, a = c, b, a, add32(temp1, temp2)
+        end
+
+        h0 = add32(h0, a)
+        h1 = add32(h1, b)
+        h2 = add32(h2, c)
+        h3 = add32(h3, d)
+        h4 = add32(h4, e)
+        h5 = add32(h5, f)
+        h6 = add32(h6, g)
+        h7 = add32(h7, h)
+    end
+
+    return format("%08x%08x%08x%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4, h5, h6, h7)
+end
+
+-- -----------------------------------------------------------------------------
+-- Manifest parsing & Fetch
+-- -----------------------------------------------------------------------------
+
+local function parseManifest(source)
+    local decoded
+    if type(util) == "table" and type(util.JSONToTable) == "function" then
+        local ok, value = pcall(util.JSONToTable, source)
+        if ok and type(value) == "table" then
+            decoded = value
+        end
+    end
+
+    if type(decoded) ~= "table" then
+        return nil, "util.JSONToTable unavailable or invalid JSON"
+    end
+
+    if type(decoded.version) ~= "string"
+        or type(decoded.sha256) ~= "string"
+        or type(decoded.url) ~= "string"
+        or type(decoded.note) ~= "string" then
+        return nil, "manifest must contain string fields: version, sha256, url, note"
+    end
+
+    decoded.sha256 = trim(decoded.sha256):lower()
+    if #decoded.sha256 ~= 64 or not decoded.sha256:match("^[0-9a-f]+$") then
+        return nil, "manifest sha256 must be 64 hex chars"
+    end
+
+    -- (б) манифест не может увести загрузку в чужой репозиторий или домен
+    if decoded.url:sub(1, #CONFIG.urlPrefix) ~= CONFIG.urlPrefix then
+        return nil, "manifest url outside allowed repository"
+    end
+
+    return decoded
+end
+
+local function fetchText(url, callback, timeoutSeconds)
+    local fetch = getApi("Fetch")
+    if type(fetch) ~= "function" then
+        callback(false, nil, "Fetch API not found")
+        return
+    end
+
+    local done = false
+    local function finish(ok, body, err)
+        if done then return end
+        done = true
+        callback(ok, body, err)
+    end
+
+    -- (е) watchdog: если Fetch не вызовет колбэк вовсе, лоадер не зависнет
+    if type(timer) == "table" and type(timer.Simple) == "function" then
+        timer.Simple(timeoutSeconds or 15, function()
+            finish(false, nil, "fetch timeout")
+        end)
+    else
+        log("Timer API unavailable: fetch without timeout")
+    end
+
+    local ok, err = pcall(fetch, url,
+        function(body, _size, _headers, code)
+            if type(body) ~= "string" then
+                finish(false, nil, "Fetch returned no text")
+                return
+            end
+            local status = tonumber(code)
+            if status and (status < 200 or status >= 300) then
+                finish(false, nil, "HTTP status " .. tostring(status))
+                return
+            end
+            finish(true, body, nil)
+        end,
+        function(reason)
+            finish(false, nil, tostring(reason or "network error"))
+        end
+    )
+
+    if not ok then
+        finish(false, nil, tostring(err))
+    end
+end
+
+-- -----------------------------------------------------------------------------
+-- Update & menu
+-- -----------------------------------------------------------------------------
+
+local function installUpdate(manifest)
+    if state.updateInProgress then return end
+    state.updateInProgress = true
+
+    log("Downloading version " .. manifest.version .. "...")
+    fetchText(manifest.url, function(ok, downloaded, fetchError)
+        if not ok then
+            state.updateInProgress = false
+            log("Download failed: " .. tostring(fetchError))
+            notify("Loader: ошибка загрузки обновления")
+            runLocal("download failed")
+            return
+        end
+
+        local newCode = normalizeCode(downloaded)
+        local downloadedHash = sha256(newCode):lower()
+        if downloadedHash ~= manifest.sha256 then
+            state.updateInProgress = false
+            log("Update rejected: SHA-256 mismatch")
+            notify("Loader: хеш обновления не совпал")
+            runLocal("hash mismatch")
+            return
+        end
+
+        local oldCode = readFile(CONFIG.scriptPath)
+        if type(oldCode) == "string" then
+            if fileExists(CONFIG.backupPath) then
+                apiCall("Delete", CONFIG.backupPath)
+            end
+            local backupOk, backupErr = writeFile(CONFIG.backupPath, oldCode)
+            if not backupOk then
+                state.updateInProgress = false
+                log("Backup failed: " .. tostring(backupErr))
+                notify("Loader: не удалось создать .bak")
+                runLocal("backup failed")
+                return
+            end
+        end
+
+        local saveOk, saveErr = writeFile(CONFIG.scriptPath, newCode)
+        if not saveOk then
+            state.updateInProgress = false
+            log("Write failed: " .. tostring(saveErr))
+            notify("Loader: не удалось сохранить файл; откат из .bak")
+            restoreBackup() -- (д)
+            runLocal("write failed")
+            return
+        end
+
+        writeFile(CONFIG.hashPath, downloadedHash .. "\n")
+
+        state.updateInProgress = false
+        state.pendingManifest = nil
+        state.checked = true
+        log("Updated to " .. manifest.version .. " (SHA-256 OK)")
+        notify("Loader: обновление установлено")
+
+        -- (д) проверяем запуск новой версии; при провале — откат
+        local ran, runErr = apiCall("runtoclientside", newCode)
+        if not ran then
+            log("New version failed to start: " .. tostring(runErr))
+            notify("Loader: новая версия не запустилась; откат")
+            restoreBackup()
+            runLocal("new version failed to start")
+        end
+    end, 30)
+end
+
+local function keepCurrent()
+    state.checked = true
+    state.pendingManifest = nil
+    log("Update skipped by user")
+    notify("Loader: оставлена текущая версия")
+    runLocal("user kept current version")
+end
+
+local function showUpdateMenu(manifest)
+    local addTab = getApi("menuaddtab")
+    local addLabel = getApi("menuaddlabel")
+    local addButton = getApi("menuaddbutton")
+
+    -- (в) меню недоступно — не тупик, а запуск локальной версии
+    if type(addTab) ~= "function" or type(addLabel) ~= "function" or type(addButton) ~= "function" then
+        log("Menu API is incomplete")
+        notify("Loader: меню недоступно; запуск локальной версии")
+        state.checked = true
+        state.pendingManifest = nil
+        runLocal("menu unavailable")
+        return
+    end
+
+    pcall(addTab, CONFIG.menuName, function()
+        pcall(addLabel, "Доступна версия: " .. manifest.version, 15, 15)
+        pcall(addLabel, "Изменения: " .. manifest.note, 15, 38)
+        pcall(addButton, "Обновить", 15, 75, function()
+            if state.pendingManifest then
+                installUpdate(state.pendingManifest)
+            end
+        end)
+        pcall(addButton, "Оставить текущую", 15, 105, keepCurrent)
+    end)
+end
+
+-- -----------------------------------------------------------------------------
+-- Entrypoint
+-- -----------------------------------------------------------------------------
+
+-- (г) часы для кулдауна: что доступно в этой среде
+local function clock()
+    if type(SysTime) == "function" then return SysTime() end
+    if type(os) == "table" and type(os.clock) == "function" then return os.clock() end
+    return nil
+end
+
+-- (г) маркер в _G переживает повторное исполнение файла
+local boot = rawget(_G, "__loaderBoot")
+if type(boot) ~= "table" then
+    boot = {}
+    rawset(_G, "__loaderBoot", boot)
+end
+
+local now = clock()
+if boot.inFlight then return end                          -- проверка уже идёт
+if now and boot.at and now - boot.at < 30 then return end -- не чаще раза в 30 с
+boot.inFlight = true
+boot.at = now
+state.checkInFlight = true
+
+if not fileExists(CONFIG.directory) then
+    apiCall("CreateDir", CONFIG.directory)
+end
+
+local localCode = readFile(CONFIG.scriptPath)
+if type(localCode) == "string" then
+    localCode = normalizeCode(localCode)
+end
+
+log("Checking for updates...")
+fetchText(CONFIG.manifestUrl, function(fetchOk, manifestBody, fetchError)
+    state.checkInFlight = false
+    boot.inFlight = false -- (г) снимаем флаг в любом исходе, включая таймаут
+
+    if not fetchOk then
+        log("Manifest fetch failed: " .. tostring(fetchError))
+        notify("Loader: нет соединения; запуск локальной версии")
+        state.checked = true
+        runLocal("offline")
+        return
+    end
+
+    local manifest, manifestErr = parseManifest(manifestBody)
+    if not manifest then
+        log("Invalid manifest: " .. tostring(manifestErr))
+        notify("Loader: ошибка manifest.json")
+        state.checked = true
+        runLocal("invalid manifest")
+        return
+    end
+
+    if type(localCode) == "string" and sha256(localCode):lower() == manifest.sha256 then
+        writeFile(CONFIG.hashPath, manifest.sha256 .. "\n")
+        state.checked = true
+        log("Already up to date (" .. manifest.version .. ")")
+        runLocal("up to date")
+        return
+    end
+
+    state.pendingManifest = manifest
+    log("Update available: " .. manifest.version .. " — " .. manifest.note)
+    notify("Loader: доступно обновление " .. manifest.version)
+    showUpdateMenu(manifest)
+end, 10)
