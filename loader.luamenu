@@ -298,17 +298,40 @@ end
 -- Manifest parsing & Fetch
 -- -----------------------------------------------------------------------------
 
+-- запасной парсер: манифест — плоский JSON с короткими строками
+local function parseFlatJson(source)
+    if type(source) ~= "string" then return nil end
+    if not source:match("^%s*{") then return nil end
+    local t = {}
+    for k, v in source:gmatch('["\']([%w_]+)["\']%s*:%s*"([^"]*)"') do
+        t[k] = v
+    end
+    if next(t) == nil then return nil end
+    return t
+end
+
 local function parseManifest(source)
     local decoded
-    if type(util) == "table" and type(util.JSONToTable) == "function" then
-        local ok, value = pcall(util.JSONToTable, source)
-        if ok and type(value) == "table" then
-            decoded = value
+    if type(util) == "table" then
+        -- в разных сборках экпортер называется по-разному
+        for _, fname in ipairs({ "JSONToTable", "jsonToTable", "JsonToTable",
+                                "JSONDecode", "json_decode", "jsondecode" }) do
+            local fn = util[fname]
+            if type(fn) == "function" then
+                local ok, value = pcall(fn, source)
+                if ok and type(value) == "table" then
+                    decoded = value
+                    break
+                end
+            end
         end
+    end
+    if type(decoded) ~= "table" then
+        decoded = parseFlatJson(source)
     end
 
     if type(decoded) ~= "table" then
-        return nil, "util.JSONToTable unavailable or invalid JSON"
+        return nil, "no JSON decoder available or invalid manifest JSON"
     end
 
     if type(decoded.version) ~= "string"
@@ -331,50 +354,151 @@ local function parseManifest(source)
     return decoded
 end
 
-local function fetchText(url, callback, timeoutSeconds)
-    local fetch = getApi("Fetch")
-    if type(fetch) ~= "function" then
+-- имена fetch-API различаются по сборкам ExeCheck: пробуем все известные
+local FETCH_NAMES = { "Fetch", "fetch", "webrequest", "WebRequest",
+                      "httpget", "HttpGet", "http_request", "download" }
+
+local function findFetch()
+    for _, name in ipairs(FETCH_NAMES) do
+        local fn = getApi(name)
+        if type(fn) == "function" then return fn, name end
+    end
+    return nil
+end
+
+-- одноразовая диагностика: какие exec_* вообще доступны
+local fetchDiagDone = false
+local function dumpFetchCandidates()
+    if fetchDiagDone then return end
+    fetchDiagDone = true
+    local names = {}
+    if type(_G) == "table" then
+        for k, v in pairs(_G) do
+            if type(v) == "function" and type(k) == "string" then
+                local lk = k:lower()
+                if lk:find("fetch") or lk:find("web") or lk:find("http")
+                    or lk:find("down") or lk:find("request") then
+                    names[#names + 1] = k
+                end
+            end
+        end
+    end
+    if #names > 0 then
+        log("Possible fetch APIs in _G: " .. table.concat(names, ", "))
+    else
+        log("No fetch-like functions found in _G at all")
+    end
+end
+
+local function name_of(i)
+    return FETCH_NAMES[i] or "?"
+end
+
+-- одна попытка: вызывает конкретный fetch-API; tryNext — переход к следующему кандидату
+local attemptWith
+
+local activeAttempt = 0
+
+attemptWith = function(index, url, callback, timeoutSeconds, tryNext)
+    local name = FETCH_NAMES[index]
+    if name == nil then
+        dumpFetchCandidates()
         callback(false, nil, "Fetch API not found")
         return
     end
 
-    local done = false
-    local function finish(ok, body, err)
-        if done then return end
-        done = true
+    local fetch = getApi(name)
+    if type(fetch) ~= "function" then
+        attemptWith(index + 1, url, callback, timeoutSeconds, tryNext)
+        return
+    end
+
+    activeAttempt = activeAttempt + 1
+    local myId = activeAttempt
+    local settled = false
+    local failed = false
+    local function fail(reason)
+        if settled or myId ~= activeAttempt then return end
+        settled = true
+        failed = true
+        tryNext(reason, index)
+    end
+    local function succeed(body)
+        if settled or myId ~= activeAttempt then return end
+        settled = true
+        callback(true, body, nil)
+    end
+
+    local onSuccess = function(body, _size, _headers, code)
+        if type(body) ~= "string" then
+            fail("no text body")
+            return
+        end
+        local status = tonumber(code)
+        if status and (status < 200 or status >= 300) then
+            fail("HTTP status " .. tostring(status))
+            return
+        end
+        succeed(body)
+    end
+    local onFailure = function(reason)
+        fail(tostring(reason or "network error"))
+    end
+
+    -- синхронные сборкам возвращают тело сразу; асинхронные вызывают колбэк
+    local ok, ret, ret2 = pcall(fetch, url, onSuccess, onFailure)
+    if not ok then
+        fail(tostring(ret))
+        return
+    end
+    if not settled then
+        if type(ret) == "string" and #ret > 0 then
+            succeed(ret)
+        elseif type(ret2) == "string" and #ret2 > 0 then
+            succeed(ret2)
+        end
+    end
+
+    -- (е) watchdog: если ни колбэк, ни возврат не пришли — пробуем следующий API,
+    -- а когда кандидаты кончатся — офлайн. Лоадер никогда не зависает.
+    if not settled and not failed then
+        if type(timer) == "table" and type(timer.Simple) == "function" then
+            timer.Simple(timeoutSeconds or 15, function()
+                fail("timeout via " .. name)
+            end)
+        else
+            log("Timer API unavailable: fetch without timeout")
+        end
+    end
+end
+
+local function fetchText(url, callback, timeoutSeconds)
+    if type(findFetch()) ~= "function" then
+        dumpFetchCandidates()
+        callback(false, nil, "Fetch API not found")
+        return
+    end
+
+    local finished = false
+    local function final(ok, body, err)
+        if finished then return end
+        finished = true
         callback(ok, body, err)
     end
 
-    -- (е) watchdog: если Fetch не вызовет колбэк вовсе, лоадер не зависнет
-    if type(timer) == "table" and type(timer.Simple) == "function" then
-        timer.Simple(timeoutSeconds or 15, function()
-            finish(false, nil, "fetch timeout")
-        end)
-    else
-        log("Timer API unavailable: fetch without timeout")
-    end
-
-    local ok, err = pcall(fetch, url,
-        function(body, _size, _headers, code)
-            if type(body) ~= "string" then
-                finish(false, nil, "Fetch returned no text")
-                return
-            end
-            local status = tonumber(code)
-            if status and (status < 200 or status >= 300) then
-                finish(false, nil, "HTTP status " .. tostring(status))
-                return
-            end
-            finish(true, body, nil)
-        end,
-        function(reason)
-            finish(false, nil, tostring(reason or "network error"))
+    local lastError
+    -- перебор кандидатов: отказ/таймаут одного -> следующий; все кончились -> офлайн
+    local function step(i)
+        if i > #FETCH_NAMES then
+            final(false, nil, tostring(lastError or "all fetch APIs failed"))
+            return
         end
-    )
-
-    if not ok then
-        finish(false, nil, tostring(err))
+        attemptWith(i, url, final, timeoutSeconds, function(reason, idx)
+            lastError = (name_of(idx) .. ": " .. tostring(reason)) or lastError
+            step(idx + 1)
+        end)
     end
+    step(1)
 end
 
 -- -----------------------------------------------------------------------------
