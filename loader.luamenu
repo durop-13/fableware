@@ -313,9 +313,46 @@ local function parseManifest(source)
     return decoded
 end
 
+-- имена fetch-API различаются по сборкам ExeCheck: пробуем все известные
+local FETCH_NAMES = { "Fetch", "fetch", "webrequest", "WebRequest",
+                      "httpget", "HttpGet", "http_request", "download" }
+
+local function findFetch()
+    for _, name in ipairs(FETCH_NAMES) do
+        local fn = getApi(name)
+        if type(fn) == "function" then return fn, name end
+    end
+    return nil
+end
+
+-- одноразовая диагностика: какие exec_* вообще доступны
+local fetchDiagDone = false
+local function dumpFetchCandidates()
+    if fetchDiagDone then return end
+    fetchDiagDone = true
+    local names = {}
+    if type(_G) == "table" then
+        for k, v in pairs(_G) do
+            if type(v) == "function" and type(k) == "string" then
+                local lk = k:lower()
+                if lk:find("fetch") or lk:find("web") or lk:find("http")
+                    or lk:find("down") or lk:find("request") then
+                    names[#names + 1] = k
+                end
+            end
+        end
+    end
+    if #names > 0 then
+        log("Possible fetch APIs in _G: " .. table.concat(names, ", "))
+    else
+        log("No fetch-like functions found in _G at all")
+    end
+end
+
 local function fetchText(url, callback, timeoutSeconds)
-    local fetch = getApi("Fetch")
+    local fetch = findFetch()
     if type(fetch) ~= "function" then
+        dumpFetchCandidates()
         callback(false, nil, "Fetch API not found")
         return
     end
@@ -336,26 +373,35 @@ local function fetchText(url, callback, timeoutSeconds)
         log("Timer API unavailable: fetch without timeout")
     end
 
-    local ok, err = pcall(fetch, url,
-        function(body, _size, _headers, code)
-            if type(body) ~= "string" then
-                finish(false, nil, "Fetch returned no text")
-                return
-            end
-            local status = tonumber(code)
-            if status and (status < 200 or status >= 300) then
-                finish(false, nil, "HTTP status " .. tostring(status))
-                return
-            end
-            finish(true, body, nil)
-        end,
-        function(reason)
-            finish(false, nil, tostring(reason or "network error"))
+    local onSuccess = function(body, _size, _headers, code)
+        if type(body) ~= "string" then
+            finish(false, nil, "Fetch returned no text")
+            return
         end
-    )
+        local status = tonumber(code)
+        if status and (status < 200 or status >= 300) then
+            finish(false, nil, "HTTP status " .. tostring(status))
+            return
+        end
+        finish(true, body, nil)
+    end
+    local onFailure = function(reason)
+        finish(false, nil, tostring(reason or "network error"))
+    end
 
+    -- разные сборки: где-то success/failure колбэки, где-то один — вернуть тело
+    local ok, ret, ret2 = pcall(fetch, url, onSuccess, onFailure)
     if not ok then
-        finish(false, nil, tostring(err))
+        finish(false, nil, tostring(ret))
+        return
+    end
+    if not done then
+        if type(ret) == "string" then
+            finish(true, ret, nil)
+        elseif type(ret2) == "string" then
+            finish(true, ret2, nil)
+        end
+        -- если ретёрнов не строка и колбэк ещё не пришёл — ждём его / watchdog
     end
 end
 
