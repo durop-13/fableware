@@ -10,8 +10,8 @@ local CONFIG = {
     scriptPath  = "loader/main.lua",
     hashPath    = "loader/main.sha256",
     backupPath  = "loader/main.lua.bak",
-    manifestUrl = "https://raw.githubusercontent.com/USER/REPO/main/manifest.json",
-    urlPrefix   = "https://raw.githubusercontent.com/USER/REPO/", -- (б) единственное разрешённое место загрузки
+manifestUrl = "https://raw.githubusercontent.com/durop-13/fableware/main/manifest.json",
+urlPrefix   = "https://raw.githubusercontent.com/durop-13/fableware/",
     menuName    = "Loader"
 }
 
