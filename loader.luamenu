@@ -2,7 +2,8 @@
     loader.luamenu
     Exechack menustate updater for one client-side Lua file.
     Hardened: URL pinning, fetch watchdog, .bak rollback,
-    menu fallback, cross-run re-entry guard.
+    menu fallback, cross-run re-entry guard,
+    fetch-API retry (executor API may appear late), auto-install.
 ]]
 
 local CONFIG = {
@@ -12,14 +13,17 @@ local CONFIG = {
     backupPath  = "loader/main.lua.bak",
 manifestUrl = "https://raw.githubusercontent.com/durop-13/fableware/main/manifest.json",
 urlPrefix   = "https://raw.githubusercontent.com/durop-13/fableware/",
-    menuName    = "Loader"
+    menuName    = "Loader",
+    autoUpdate  = true,         -- ставить обновление сразу; SHA-256 всё равно проверяется
+    apiRetries  = { 2, 6, 12 }  -- повторы, если Fetch API экзекутора ещё не появился
 }
 
 local state = {
     checked          = false,
     checkInFlight    = false,
     updateInProgress = false,
-    pendingManifest  = nil
+    pendingManifest  = nil,
+    attempt          = 0
 }
 
 -- -----------------------------------------------------------------------------
@@ -54,6 +58,20 @@ local function notify(message)
     if type(fn) == "function" then
         pcall(fn, tostring(message))
     end
+end
+
+-- (г) маркер в _G переживает повторное исполнение файла; создаём заранее,
+-- чтобы installUpdate и entrypoint работали с одной таблицей
+local boot = rawget(_G, "__loaderBoot")
+if type(boot) ~= "table" then
+    boot = {}
+    rawset(_G, "__loaderBoot", boot)
+end
+
+-- проверка завершена (любой исход): снимаем флаги повторного входа
+local function checkDone()
+    state.checkInFlight = false
+    boot.inFlight = false
 end
 
 local function trim(value)
@@ -371,6 +389,7 @@ local function installUpdate(manifest)
     fetchText(manifest.url, function(ok, downloaded, fetchError)
         if not ok then
             state.updateInProgress = false
+            checkDone()
             log("Download failed: " .. tostring(fetchError))
             notify("Loader: ошибка загрузки обновления")
             runLocal("download failed")
@@ -381,6 +400,7 @@ local function installUpdate(manifest)
         local downloadedHash = sha256(newCode):lower()
         if downloadedHash ~= manifest.sha256 then
             state.updateInProgress = false
+            checkDone()
             log("Update rejected: SHA-256 mismatch")
             notify("Loader: хеш обновления не совпал")
             runLocal("hash mismatch")
@@ -395,6 +415,7 @@ local function installUpdate(manifest)
             local backupOk, backupErr = writeFile(CONFIG.backupPath, oldCode)
             if not backupOk then
                 state.updateInProgress = false
+                checkDone()
                 log("Backup failed: " .. tostring(backupErr))
                 notify("Loader: не удалось создать .bak")
                 runLocal("backup failed")
@@ -405,6 +426,7 @@ local function installUpdate(manifest)
         local saveOk, saveErr = writeFile(CONFIG.scriptPath, newCode)
         if not saveOk then
             state.updateInProgress = false
+            checkDone()
             log("Write failed: " .. tostring(saveErr))
             notify("Loader: не удалось сохранить файл; откат из .bak")
             restoreBackup() -- (д)
@@ -417,7 +439,8 @@ local function installUpdate(manifest)
         state.updateInProgress = false
         state.pendingManifest = nil
         state.checked = true
-        log("Updated to " .. manifest.version .. " (SHA-256 OK)")
+        checkDone()
+        log("Updated to " .. manifest.version .. " (" .. #newCode .. " bytes, SHA-256 OK)")
         notify("Loader: обновление установлено")
 
         -- (д) проверяем запуск новой версии; при провале — откат
@@ -477,11 +500,70 @@ local function clock()
     return nil
 end
 
--- (г) маркер в _G переживает повторное исполнение файла
-local boot = rawget(_G, "__loaderBoot")
-if type(boot) ~= "table" then
-    boot = {}
-    rawset(_G, "__loaderBoot", boot)
+-- (ж) одна попытка проверки; при «Fetch API not found» переносится по таймеру
+local function runCheck()
+    local localCode = readFile(CONFIG.scriptPath)
+    if type(localCode) == "string" then
+        localCode = normalizeCode(localCode)
+    end
+
+    log("Checking for updates...")
+    fetchText(CONFIG.manifestUrl, function(fetchOk, manifestBody, fetchError)
+        if not fetchOk then
+            local err = tostring(fetchError)
+
+            -- (ж) API экзекутора ещё не заинжектился — повторяем, а не уходим в оффлайн
+            if err:find("Fetch API not found", 1, true)
+                and type(timer) == "table" and type(timer.Simple) == "function" then
+                local idx = state.attempt + 1
+                local delay = CONFIG.apiRetries[idx]
+                if delay then
+                    state.attempt = idx
+                    log("Fetch API not ready; retry " .. idx .. "/" .. #CONFIG.apiRetries
+                        .. " in " .. delay .. "s")
+                    timer.Simple(delay, runCheck)
+                    return
+                end
+            end
+
+            checkDone()
+            log("Manifest fetch failed: " .. err)
+            notify("Loader: нет соединения; запуск локальной версии")
+            state.checked = true
+            runLocal("offline")
+            return
+        end
+
+        checkDone()
+
+        local manifest, manifestErr = parseManifest(manifestBody)
+        if not manifest then
+            log("Invalid manifest: " .. tostring(manifestErr))
+            notify("Loader: ошибка manifest.json")
+            state.checked = true
+            runLocal("invalid manifest")
+            return
+        end
+
+        if type(localCode) == "string" and sha256(localCode):lower() == manifest.sha256 then
+            writeFile(CONFIG.hashPath, manifest.sha256 .. "\n")
+            state.checked = true
+            log("Already up to date (" .. manifest.version .. ")")
+            runLocal("up to date")
+            return
+        end
+
+        state.pendingManifest = manifest
+        log("Update available: " .. manifest.version .. " — " .. manifest.note)
+        notify("Loader: доступно обновление " .. manifest.version)
+
+        -- автоустановка; SHA-256 проверяется в installUpdate в любом случае
+        if CONFIG.autoUpdate then
+            installUpdate(manifest)
+        else
+            showUpdateMenu(manifest)
+        end
+    end, 10)
 end
 
 local now = clock()
@@ -490,48 +572,10 @@ if now and boot.at and now - boot.at < 30 then return end -- не чаще ра�
 boot.inFlight = true
 boot.at = now
 state.checkInFlight = true
+state.attempt = 0
 
 if not fileExists(CONFIG.directory) then
     apiCall("CreateDir", CONFIG.directory)
 end
 
-local localCode = readFile(CONFIG.scriptPath)
-if type(localCode) == "string" then
-    localCode = normalizeCode(localCode)
-end
-
-log("Checking for updates...")
-fetchText(CONFIG.manifestUrl, function(fetchOk, manifestBody, fetchError)
-    state.checkInFlight = false
-    boot.inFlight = false -- (г) снимаем флаг в любом исходе, включая таймаут
-
-    if not fetchOk then
-        log("Manifest fetch failed: " .. tostring(fetchError))
-        notify("Loader: нет соединения; запуск локальной версии")
-        state.checked = true
-        runLocal("offline")
-        return
-    end
-
-    local manifest, manifestErr = parseManifest(manifestBody)
-    if not manifest then
-        log("Invalid manifest: " .. tostring(manifestErr))
-        notify("Loader: ошибка manifest.json")
-        state.checked = true
-        runLocal("invalid manifest")
-        return
-    end
-
-    if type(localCode) == "string" and sha256(localCode):lower() == manifest.sha256 then
-        writeFile(CONFIG.hashPath, manifest.sha256 .. "\n")
-        state.checked = true
-        log("Already up to date (" .. manifest.version .. ")")
-        runLocal("up to date")
-        return
-    end
-
-    state.pendingManifest = manifest
-    log("Update available: " .. manifest.version .. " — " .. manifest.note)
-    notify("Loader: доступно обновление " .. manifest.version)
-    showUpdateMenu(manifest)
-end, 10)
+runCheck()
