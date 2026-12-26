@@ -1,7 +1,6 @@
-
 {
   "version": "0.1.0",
-  "sha256": "бля тчоб я не забыл сюда добавить sha256",
+  "sha256": "cc419be65b9e4bfdd5eda4953f0c8fc7c9794b189c43de6320f6dda8a8e8fcc7",
   "url": "https://raw.githubusercontent.com/durop-13/fableware/main/loader/main.lua",
-  "note": "первая сборка: каркас util/config/ui"
+  "note": "стаб: проверка цепочки обновлений"
 }
