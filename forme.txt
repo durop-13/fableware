@@ -21,4 +21,4 @@
 ├── loader.luamenu           # лоадер в корне, адрес репо уже вписан
 ├── .gitignore
 ├── LICENSE
-└── README.md
+└── README.md осталось добавить дисхрон пакетов test
