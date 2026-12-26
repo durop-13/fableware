@@ -1,6 +1,6 @@
 {
-  "version": "0.1.0",
-  "sha256": "cc419be65b9e4bfdd5eda4953f0c8fc7c9794b189c43de6320f6dda8a8e8fcc7",
+  "version": "0.2.0",
+  "sha256": "537afc9ad88b0c333225b9b2b751f2210ea0f18a6aa108b68e6a21967630e53b",
   "url": "https://raw.githubusercontent.com/durop-13/fableware/main/loader/main.lua",
-  "note": "стаб: проверка цепочки обновлений"
+  "note": "AutoRP + NetDumper + ChatLog; фикс клиентского бандла"
 }
