@@ -156,8 +156,10 @@ end
 local function wrapVoidFn(fn, after)
     if wrapped[fn] then return fn end
     local function wrapper(...)
-        fn(...)
+        local results = { fn(...) }
         after(...)
+        local unpack = table.unpack or unpack
+        return unpack(results)
     end
     wrapped[fn] = true
     return wrapper
@@ -234,13 +236,15 @@ local function wrapReceiverImpl(name, fn)
         refreshEnabled()
         if not enabled then return fn(len) end
         current = startEntry("IN", name, len)
-        local ok, err = pcall(fn, len)
+        local results = { pcall(fn, len) }
         finishEntry(current)
         current = nil
-        if not ok then
-            util.log("netdump: ошибка приёмника '" .. tostring(name) .. "': " .. tostring(err))
+        if not results[1] then
+            util.log("netdump: ошибка приёмника '" .. tostring(name) .. "': " .. tostring(results[2]))
+            return nil
         end
-        return ok, err
+        local unpack = table.unpack or unpack
+        return unpack(results, 2)
     end
     wrapped[fn] = true
     return receiver
@@ -286,6 +290,11 @@ local function flush()
     queue = {}
 
     local wrote = appendLog(lines)
+    if not wrote then
+        for i = #lines, 1, -1 do
+            table.insert(queue, 1, lines[i])
+        end
+    end
     util.log(("netdump: сброшено %d сообщ.%s"):format(#lines,
         wrote and (" -> " .. LOG_PATH) or " (файл недоступен)"))
 end
