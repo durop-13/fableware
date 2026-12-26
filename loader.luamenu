@@ -3,7 +3,8 @@
     Exechack menustate updater for one client-side Lua file.
     Hardened: URL pinning, fetch watchdog, .bak rollback,
     menu fallback, cross-run re-entry guard,
-    fetch-API retry (executor API may appear late), auto-install.
+    fetch-API retry (executor API may appear late), auto-install,
+    fetch-API candidates + fallback JSON parser (merge of qwen branch).
 ]]
 
 local CONFIG = {
@@ -298,17 +299,40 @@ end
 -- Manifest parsing & Fetch
 -- -----------------------------------------------------------------------------
 
+-- запасной парсер (идея qwen-бранча): манифест — плоский JSON с короткими строками
+local function parseFlatJson(source)
+    if type(source) ~= "string" then return nil end
+    if not source:match("^%s*{") then return nil end
+    local t = {}
+    for k, v in source:gmatch('["\']([%w_]+)["\']%s*:%s*"([^"]*)"') do
+        t[k] = v
+    end
+    if next(t) == nil then return nil end
+    return t
+end
+
 local function parseManifest(source)
     local decoded
-    if type(util) == "table" and type(util.JSONToTable) == "function" then
-        local ok, value = pcall(util.JSONToTable, source)
-        if ok and type(value) == "table" then
-            decoded = value
+    if type(util) == "table" then
+        -- в разных сборках JSON-декодер называется по-разному
+        for _, fname in ipairs({ "JSONToTable", "jsonToTable", "JsonToTable",
+                                "JSONDecode", "json_decode", "jsondecode" }) do
+            local fn = util[fname]
+            if type(fn) == "function" then
+                local ok, value = pcall(fn, source)
+                if ok and type(value) == "table" then
+                    decoded = value
+                    break
+                end
+            end
         end
+    end
+    if type(decoded) ~= "table" then
+        decoded = parseFlatJson(source)
     end
 
     if type(decoded) ~= "table" then
-        return nil, "util.JSONToTable unavailable or invalid JSON"
+        return nil, "no JSON decoder available or invalid manifest JSON"
     end
 
     if type(decoded.version) ~= "string"
@@ -331,50 +355,144 @@ local function parseManifest(source)
     return decoded
 end
 
-local function fetchText(url, callback, timeoutSeconds)
-    local fetch = getApi("Fetch")
-    if type(fetch) ~= "function" then
-        callback(false, nil, "Fetch API not found")
-        return
-    end
+-- имена fetch-API различаются по сборкам: пробуем все известные кандидаты
+local FETCH_NAMES = { "Fetch", "fetch", "HTTPRequest", "http_request",
+                      "webrequest", "WebRequest", "httpget", "HttpGet", "download" }
 
-    local done = false
-    local function finish(ok, body, err)
-        if done then return end
-        done = true
+local function findFetch()
+    for _, name in ipairs(FETCH_NAMES) do
+        local fn = getApi(name)
+        if type(fn) == "function" then return fn, name end
+    end
+    return nil
+end
+
+-- одноразовая диагностика: какие сетевые функции вообще видны в _G
+local fetchDiagDone = false
+local function dumpFetchCandidates()
+    if fetchDiagDone then return end
+    fetchDiagDone = true
+    local names = {}
+    if type(_G) == "table" then
+        pcall(function()
+            for k, v in pairs(_G) do
+                if #names >= 12 then break end
+                if type(v) == "function" and type(k) == "string" then
+                    local lk = k:lower()
+                    if lk:find("fetch") or lk:find("web") or lk:find("http")
+                        or lk:find("down") or lk:find("request") then
+                        names[#names + 1] = k
+                    end
+                end
+            end
+        end)
+    end
+    if #names > 0 then
+        log("Possible fetch APIs in _G: " .. table.concat(names, ", "))
+    else
+        log("No fetch-like functions found in _G at all")
+    end
+end
+
+-- fetchText с перебором кандидатов (идея qwen-бранча, гонка исправлена):
+-- отказ/таймаут одного API -> следующий; ни один не найден -> "Fetch API not found"
+-- (по нему runCheck делает ретраи 2/6/12 с). Каждая цепочка независима:
+-- chainDone гасит устаревшие watchdog-таймеры, глобального счётчика попыток нет,
+-- поэтому цепочка манифеста не может заблокировать цепочку скачивания.
+local function fetchText(url, callback, timeoutSeconds)
+    local chainDone = false
+    local finished = false
+
+    local function final(ok, body, err)
+        if finished then return end
+        finished = true
+        chainDone = true
         callback(ok, body, err)
     end
 
-    -- (е) watchdog: если Fetch не вызовет колбэк вовсе, лоадер не зависнет
-    if type(timer) == "table" and type(timer.Simple) == "function" then
-        timer.Simple(timeoutSeconds or 15, function()
-            finish(false, nil, "fetch timeout")
-        end)
-    else
-        log("Timer API unavailable: fetch without timeout")
-    end
+    local foundAny = false
+    local lastError
 
-    local ok, err = pcall(fetch, url,
-        function(body, _size, _headers, code)
+    local attemptWith
+    attemptWith = function(index)
+        if chainDone then return end
+        local name = FETCH_NAMES[index]
+        if name == nil then
+            if not foundAny then
+                dumpFetchCandidates()
+                final(false, nil, "Fetch API not found")
+            else
+                final(false, nil, tostring(lastError or "all fetch APIs failed"))
+            end
+            return
+        end
+
+        local fetch = getApi(name)
+        if type(fetch) ~= "function" then
+            attemptWith(index + 1)
+            return
+        end
+        foundAny = true
+
+        local settled = false
+        local function fail(reason)
+            if settled or chainDone then return end
+            settled = true
+            lastError = name .. ": " .. tostring(reason)
+            attemptWith(index + 1)
+        end
+        local function succeed(body)
+            if settled or chainDone then return end
+            settled = true
+            final(true, body, nil)
+        end
+
+        local onSuccess = function(body, _size, _headers, code)
             if type(body) ~= "string" then
-                finish(false, nil, "Fetch returned no text")
+                fail("no text body")
                 return
             end
             local status = tonumber(code)
             if status and (status < 200 or status >= 300) then
-                finish(false, nil, "HTTP status " .. tostring(status))
+                fail("HTTP status " .. tostring(status))
                 return
             end
-            finish(true, body, nil)
-        end,
-        function(reason)
-            finish(false, nil, tostring(reason or "network error"))
+            succeed(body)
         end
-    )
+        local onFailure = function(reason)
+            fail(tostring(reason or "network error"))
+        end
 
-    if not ok then
-        finish(false, nil, tostring(err))
+        -- синхронные сборки возвращают тело сразу; асинхронные вызывают колбэк
+        local ok, ret, ret2 = pcall(fetch, url, onSuccess, onFailure)
+        if not ok then
+            fail(tostring(ret))
+            return
+        end
+        if not settled then
+            if type(ret) == "string" and #ret > 0 then
+                succeed(ret)
+            elseif type(ret2) == "string" and #ret2 > 0 then
+                succeed(ret2)
+            end
+        end
+
+        -- watchdog: если ни колбэк, ни возврат не пришли — следующий кандидат,
+        -- а когда кандидаты кончатся — офлайн. Лоадер никогда не зависает.
+        if not settled then
+            if type(timer) == "table" and type(timer.Simple) == "function" then
+                timer.Simple(timeoutSeconds or 15, function()
+                    if not settled and not chainDone then
+                        fail("timeout via " .. name)
+                    end
+                end)
+            else
+                log("Timer API unavailable: fetch without timeout on '" .. name .. "'")
+            end
+        end
     end
+
+    attemptWith(1)
 end
 
 -- -----------------------------------------------------------------------------
