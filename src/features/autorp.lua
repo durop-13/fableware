@@ -54,9 +54,55 @@ local function say(text)
     end
 end
 
+local function trim(value)
+    return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function parseCustom(source)
+    if type(source) ~= "string" then
+        return nil, "сценарий должен быть текстом"
+    end
+
+    local steps = {}
+    local start = 1
+    while true do
+        local separator = source:find(";", start, true)
+        local row = trim(source:sub(start, separator and separator - 1 or #source))
+        local rowNumber = #steps + 1
+
+        if row == "" then
+            return nil, ("пустая реплика #%d"):format(rowNumber)
+        end
+        if rowNumber > 20 then
+            return nil, "можно задать не больше 20 реплик"
+        end
+
+        local divider = row:find("|", 1, true)
+        if not divider then
+            return nil, ("реплика #%d: нужен формат секунды|текст"):format(rowNumber)
+        end
+
+        local delayText = trim(row:sub(1, divider - 1))
+        local text = trim(row:sub(divider + 1))
+        local delay = tonumber(delayText)
+        if not delay or delay ~= delay or delay < 0 or delay > 60 then
+            return nil, ("реплика #%d: задержка должна быть от 0 до 60 секунд"):format(rowNumber)
+        end
+        if text == "" then
+            return nil, ("реплика #%d: текст не может быть пустым"):format(rowNumber)
+        end
+
+        steps[#steps + 1] = { t = delay, text = text }
+        if not separator then break end
+        start = separator + 1
+    end
+
+    return steps
+end
+
 function M.run(id)
     local seq = M.sequences[id]
-    if not seq then
+    if not seq and id ~= "custom" then
         util.log("autorp: нет сценария '" .. tostring(id) .. "'")
         return false
     end
@@ -66,27 +112,47 @@ function M.run(id)
         return false
     end
 
-    local speed = tonumber(config.get("FW_AUTORP_SPEED")) or 1
-    if speed <= 0 then speed = 1 end
+    local steps, name, speed
+    if id == "custom" then
+        local parseError
+        steps, parseError = parseCustom(config.get("FW_AUTORP_CUSTOM"))
+        if not steps then
+            util.log("autorp: " .. parseError)
+            util.notify("AutoRP: " .. parseError)
+            return false
+        end
+        name = "Свой сценарий"
+        speed = 1
+    else
+        steps = seq.steps
+        name = seq.name
+        speed = tonumber(config.get("FW_AUTORP_SPEED")) or 1
+        if speed <= 0 then speed = 1 end
+    end
 
     local target = aimTarget()
     M.stop()
 
-    for i, step in ipairs(seq.steps) do
-        local delay = (tonumber(step.t) or 1) * speed
+    local function scheduleStep(i)
+        local step = steps[i]
+        if not step then return end
+
         local text  = tostring(step.text)
         if target and target ~= "" then
             text = text:gsub("{target}", target)
         end
-        local stamp = ("[%s %d/%d]"):format(seq.name, i, #seq.steps)
+        local stamp = ("[%s %d/%d]"):format(name, i, #steps)
+        local delay = (tonumber(step.t) or 1) * speed
         timer.Create(BASE .. i, delay, 1, function()
             say(text)
             util.log("autorp " .. stamp .. " " .. text)
+            scheduleStep(i + 1)
         end)
     end
+    scheduleStep(1)
 
     util.notify(("AutoRP: «%s» запущен (%d шагов)%s")
-        :format(seq.name, #seq.steps, target and (", цель: " .. target) or ""))
+        :format(name, #steps, target and (", цель: " .. target) or ""))
     return true
 end
 
@@ -126,6 +192,8 @@ function M.init()
                 end
                 lastKey = down
             end
+        else
+            lastKey = false
         end
 
         -- мост меню -> клиент: кнопки в menustate инкрементят FW_AUTORP_TRG

@@ -12,6 +12,7 @@ M.defaults = {
     FW_AUTORP_KEYSEQ  = "arrest", -- какой сценарий вешать на хоткей
     FW_AUTORP_SEQ     = "arrest", -- какой сценарий запускать кнопкой меню
     FW_AUTORP_TRG     = 0,      -- счётчик триггеров (мост меню -> клиент)
+    FW_AUTORP_CUSTOM  = "",     -- формат: секунды|текст;секунды|текст
 
     -- NetDumper (src/features/netdumper.lua)
     FW_NETDUMP_ENABLED = false, -- главный выключатель

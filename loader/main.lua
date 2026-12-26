@@ -58,6 +58,7 @@ M.defaults = {
     FW_AUTORP_KEYSEQ  = "arrest", -- какой сценарий вешать на хоткей
     FW_AUTORP_SEQ     = "arrest", -- какой сценарий запускать кнопкой меню
     FW_AUTORP_TRG     = 0,      -- счётчик триггеров (мост меню -> клиент)
+    FW_AUTORP_CUSTOM  = "",     -- формат: секунды|текст;секунды|текст
 
     -- NetDumper (src/features/netdumper.lua)
     FW_NETDUMP_ENABLED = false, -- главный выключатель
@@ -181,9 +182,55 @@ local function say(text)
     end
 end
 
+local function trim(value)
+    return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function parseCustom(source)
+    if type(source) ~= "string" then
+        return nil, "сценарий должен быть текстом"
+    end
+
+    local steps = {}
+    local start = 1
+    while true do
+        local separator = source:find(";", start, true)
+        local row = trim(source:sub(start, separator and separator - 1 or #source))
+        local rowNumber = #steps + 1
+
+        if row == "" then
+            return nil, ("пустая реплика #%d"):format(rowNumber)
+        end
+        if rowNumber > 20 then
+            return nil, "можно задать не больше 20 реплик"
+        end
+
+        local divider = row:find("|", 1, true)
+        if not divider then
+            return nil, ("реплика #%d: нужен формат секунды|текст"):format(rowNumber)
+        end
+
+        local delayText = trim(row:sub(1, divider - 1))
+        local text = trim(row:sub(divider + 1))
+        local delay = tonumber(delayText)
+        if not delay or delay ~= delay or delay < 0 or delay > 60 then
+            return nil, ("реплика #%d: задержка должна быть от 0 до 60 секунд"):format(rowNumber)
+        end
+        if text == "" then
+            return nil, ("реплика #%d: текст не может быть пустым"):format(rowNumber)
+        end
+
+        steps[#steps + 1] = { t = delay, text = text }
+        if not separator then break end
+        start = separator + 1
+    end
+
+    return steps
+end
+
 function M.run(id)
     local seq = M.sequences[id]
-    if not seq then
+    if not seq and id ~= "custom" then
         util.log("autorp: нет сценария '" .. tostring(id) .. "'")
         return false
     end
@@ -193,27 +240,47 @@ function M.run(id)
         return false
     end
 
-    local speed = tonumber(config.get("FW_AUTORP_SPEED")) or 1
-    if speed <= 0 then speed = 1 end
+    local steps, name, speed
+    if id == "custom" then
+        local parseError
+        steps, parseError = parseCustom(config.get("FW_AUTORP_CUSTOM"))
+        if not steps then
+            util.log("autorp: " .. parseError)
+            util.notify("AutoRP: " .. parseError)
+            return false
+        end
+        name = "Свой сценарий"
+        speed = 1
+    else
+        steps = seq.steps
+        name = seq.name
+        speed = tonumber(config.get("FW_AUTORP_SPEED")) or 1
+        if speed <= 0 then speed = 1 end
+    end
 
     local target = aimTarget()
     M.stop()
 
-    for i, step in ipairs(seq.steps) do
-        local delay = (tonumber(step.t) or 1) * speed
+    local function scheduleStep(i)
+        local step = steps[i]
+        if not step then return end
+
         local text  = tostring(step.text)
         if target and target ~= "" then
             text = text:gsub("{target}", target)
         end
-        local stamp = ("[%s %d/%d]"):format(seq.name, i, #seq.steps)
+        local stamp = ("[%s %d/%d]"):format(name, i, #steps)
+        local delay = (tonumber(step.t) or 1) * speed
         timer.Create(BASE .. i, delay, 1, function()
             say(text)
             util.log("autorp " .. stamp .. " " .. text)
+            scheduleStep(i + 1)
         end)
     end
+    scheduleStep(1)
 
     util.notify(("AutoRP: «%s» запущен (%d шагов)%s")
-        :format(seq.name, #seq.steps, target and (", цель: " .. target) or ""))
+        :format(name, #steps, target and (", цель: " .. target) or ""))
     return true
 end
 
@@ -253,6 +320,8 @@ function M.init()
                 end
                 lastKey = down
             end
+        else
+            lastKey = false
         end
 
         -- мост меню -> клиент: кнопки в menustate инкрементят FW_AUTORP_TRG
@@ -429,8 +498,10 @@ end
 local function wrapVoidFn(fn, after)
     if wrapped[fn] then return fn end
     local function wrapper(...)
-        fn(...)
+        local results = { fn(...) }
         after(...)
+        local unpack = table.unpack or unpack
+        return unpack(results)
     end
     wrapped[fn] = true
     return wrapper
@@ -507,13 +578,15 @@ local function wrapReceiverImpl(name, fn)
         refreshEnabled()
         if not enabled then return fn(len) end
         current = startEntry("IN", name, len)
-        local ok, err = pcall(fn, len)
+        local results = { pcall(fn, len) }
         finishEntry(current)
         current = nil
-        if not ok then
-            util.log("netdump: ошибка приёмника '" .. tostring(name) .. "': " .. tostring(err))
+        if not results[1] then
+            util.log("netdump: ошибка приёмника '" .. tostring(name) .. "': " .. tostring(results[2]))
+            return nil
         end
-        return ok, err
+        local unpack = table.unpack or unpack
+        return unpack(results, 2)
     end
     wrapped[fn] = true
     return receiver
@@ -559,6 +632,11 @@ local function flush()
     queue = {}
 
     local wrote = appendLog(lines)
+    if not wrote then
+        for i = #lines, 1, -1 do
+            table.insert(queue, 1, lines[i])
+        end
+    end
     util.log(("netdump: сброшено %d сообщ.%s"):format(#lines,
         wrote and (" -> " .. LOG_PATH) or " (файл недоступен)"))
 end
@@ -639,7 +717,11 @@ local function flush()
     end
 
     if #buffer == 0 then return end
-    if not (config.get("FW_CHATLOG_ENABLED") and type(file) == "table") then return end
+    if not config.get("FW_CHATLOG_ENABLED") then
+        buffer = {}
+        return
+    end
+    if type(file) ~= "table" then return end
 
     local path = logPath()
     local old = ""
@@ -647,8 +729,9 @@ local function flush()
         if file.Exists(path, "DATA") then old = file.Read(path, "DATA") or "" end
     end)
 
-    local count = #buffer
-    local add = table.concat(buffer, "\n")
+    local lines = buffer
+    local count = #lines
+    local add = table.concat(lines, "\n")
     buffer = {}
 
     if #old + #add > ROTATE_AT then
@@ -660,6 +743,11 @@ local function flush()
     end
 
     local wrote = pcall(function() file.Write(path, old .. add .. "\n") end)
+    if not wrote then
+        for i = #lines, 1, -1 do
+            table.insert(buffer, 1, lines[i])
+        end
+    end
     util.log(("chatlog: +%d строк -> %s%s"):format(count, path, wrote and "" or " (ошибка записи)"))
 end
 

@@ -9,7 +9,7 @@ local util   = require("util")
 local config = require("config")
 local M      = {}
 
-local VERSION = "0.2.0"
+local VERSION = "0.2.1"
 
 -- инкремент cfg-счётчика: мост кнопок меню в клиентскую часть
 local function bump(key, seqKey, seqValue)
@@ -78,6 +78,19 @@ function M.init()
             end)
             pcall(addButton, "▶ Покушение (Стоять! Полиция)", 15, 245, function()
                 bump("FW_AUTORP_TRG", "FW_AUTORP_SEQ", "crime")
+            end)
+        end
+        if type(addLabel) == "function" then
+            pcall(addLabel, "Свой: 0|Привет;2.5|Ответ (до 20 реплик, пауза 0–60с)", 15, 280, 12, 320, 20)
+        end
+        if type(addText) == "function" then
+            pcall(addText, 15, 305, 300, function(text)
+                config.set("FW_AUTORP_CUSTOM", tostring(text or ""))
+            end)
+        end
+        if type(addButton) == "function" then
+            pcall(addButton, "▶ Запустить свой сценарий", 15, 340, function()
+                bump("FW_AUTORP_TRG", "FW_AUTORP_SEQ", "custom")
             end)
         end
     end)

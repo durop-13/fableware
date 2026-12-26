@@ -44,7 +44,11 @@ local function flush()
     end
 
     if #buffer == 0 then return end
-    if not (config.get("FW_CHATLOG_ENABLED") and type(file) == "table") then return end
+    if not config.get("FW_CHATLOG_ENABLED") then
+        buffer = {}
+        return
+    end
+    if type(file) ~= "table" then return end
 
     local path = logPath()
     local old = ""
@@ -52,8 +56,9 @@ local function flush()
         if file.Exists(path, "DATA") then old = file.Read(path, "DATA") or "" end
     end)
 
-    local count = #buffer
-    local add = table.concat(buffer, "\n")
+    local lines = buffer
+    local count = #lines
+    local add = table.concat(lines, "\n")
     buffer = {}
 
     if #old + #add > ROTATE_AT then
@@ -65,6 +70,11 @@ local function flush()
     end
 
     local wrote = pcall(function() file.Write(path, old .. add .. "\n") end)
+    if not wrote then
+        for i = #lines, 1, -1 do
+            table.insert(buffer, 1, lines[i])
+        end
+    end
     util.log(("chatlog: +%d строк -> %s%s"):format(count, path, wrote and "" or " (ошибка записи)"))
 end
 
