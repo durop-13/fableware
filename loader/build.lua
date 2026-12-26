@@ -4,13 +4,13 @@
 
     Собирает два бандла:
       loader/fableware.luamenu  (menustate: util, config, ui, menu_bootstrap)
-      loader/main.lua           (client:    util, config, bootstrap)
+      loader/main.lua           (client:    util, config, features/*, bootstrap)
     Считает SHA-256 клиентского бандла и пишет manifest.json.
     Секция SHA-256 идентична loader.luamenu — при правках синхронизировать обе.
 ]]
 
 local REPO = {
-    user   = "USER",
+    user   = "durop-13",
     name   = "fableware",
     branch = "main",
 }
@@ -24,7 +24,8 @@ local TARGETS = {
         out     = "loader/fableware.luamenu",
     },
     {
-        modules = { "util", "config", "bootstrap" },
+        modules = { "util", "config", "features/autorp", "features/netdumper",
+                    "features/chatlog", "bootstrap" },
         entry   = "bootstrap",
         out     = "loader/main.lua",
     },

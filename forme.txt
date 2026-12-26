@@ -1,19 +1,24 @@
 скелет такой fableware/
 ├── loader/
-│   ├── loader.luamenu       # сам лоадер (тот код, что ты показывал)
+│   ├── loader.luamenu       # сам лоадер (menustate, качает обновления)
 │   ├── main.lua             # СГЕНЕРИРОВАННЫЙ бандл (не править руками)
+│   ├── fableware.luamenu    # СГЕНЕРИРОВАННЫЙ меню-бандл (не править руками)
+│   ├── build.lua            # сборка: lua loader/build.lua <версия> "заметка"
 │   ├── main.lua.bak         # в .gitignore (создаётся локально у клиента)
 │   └── main.sha256          # в .gitignore (тоже локально)
 ├── src/                     # исходники контента
-│   ├── util.lua будет реализавногг 
-│   ├── config.lua будет 
-│   ├── ui.lua будет 
+│   ├── util.lua             есть
+│   ├── config.lua           есть
+│   ├── ui.lua               есть (табы: Fableware/AutoRP/NetDumper/ChatLog)
 │   ├── features/
-│   │   ├── aimbot.lua не будет 
-│   │   └── esp.lua не будет 
-│   └── bootstrap.lua        # последним: связывает модули
-├── manifest.json будет            # в корне main-ветки
-├── build.lua   будет  хз зачем             # склейка src/* -> loader/main.lua + пересчёт sha256
+│   │   ├── autorp.lua       есть  (сценарии arrest/crime, задержки, хоткей, fw_rp)
+│   │   ├── netdumper.lua    есть  (in+out, отложенный сброс, фильтр, ротация лога)
+│   │   ├── chatlog.lua      есть  (лог чата с таймстампами, ротация)
+│   │   ├── aimbot.lua не будет
+│   │   └── esp.lua не будет
+│   └── bootstrap.lua        есть (связывает модули, entry клиентского бандла)
+├── manifest.json есть       # в корне main-ветки, в него смотрит лоадер
+├── loader.luamenu           # лоадер в корне, адрес репо уже вписан
 ├── .gitignore
 ├── LICENSE
 └── README.md

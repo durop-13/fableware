@@ -1,15 +1,13 @@
--- src/bootstrap.lua — связывает модули, выполняется последним
-local util   = require("util")
-local config = require("config")
-local ui     = require("ui")
+-- src/bootstrap.lua — клиентский entry: связывает модули, выполняется последним
+-- (ui.lua живёт в menustate-бандле и сюда не входит — иначе бандл падал на старте)
+local util = require("util")
 
-local wasDown = false
-hook.Add("Think", "fableware_menukey", function()
-    local down = input.IsKeyDown(config.get("menuKey"))
-    if down and not wasDown then
-        ui.toggle()
-    end
-    wasDown = down
-end)
+local autorp    = require("features/autorp")
+local netdumper = require("features/netdumper")
+local chatlog   = require("features/chatlog")
 
-util.log("ready, menu key: INSERT")
+autorp.init()
+netdumper.init()
+chatlog.init()
+
+util.log("ready: fw_rp <arrest|crime>, меню Fableware -> AutoRP / NetDumper / ChatLog")

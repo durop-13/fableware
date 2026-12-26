@@ -4,6 +4,24 @@ local M = {}
 M.defaults = {
     FW_PRINTONSPAWN = false,
     FW_DEBUG        = false,
+
+    -- AutoRP (src/features/autorp.lua)
+    FW_AUTORP_ENABLED = false,  -- главный выключатель
+    FW_AUTORP_SPEED   = 1,      -- множитель задержек сценария (слайдер 0.5..3)
+    FW_AUTORP_KEY     = 0,      -- код клавиши из menuaddbinder (0 = нет)
+    FW_AUTORP_KEYSEQ  = "arrest", -- какой сценарий вешать на хоткей
+    FW_AUTORP_SEQ     = "arrest", -- какой сценарий запускать кнопкой меню
+    FW_AUTORP_TRG     = 0,      -- счётчик триггеров (мост меню -> клиент)
+
+    -- NetDumper (src/features/netdumper.lua)
+    FW_NETDUMP_ENABLED = false, -- главный выключатель
+    FW_NETDUMP_FLUSH   = 2,     -- сек между сбросами лога (слайдер 1..10)
+    FW_NETDUMP_FILTER  = "",    -- подстрока имени сообщения (textentry), пусто = всё
+    FW_NETDUMP_CMD     = 0,     -- счётчик «очистить лог» (мост меню -> клиент)
+
+    -- ChatLog (src/features/chatlog.lua)
+    FW_CHATLOG_ENABLED = false, -- главный выключатель
+    FW_CHATLOG_CMD     = 0,     -- счётчик «очистить лог» (мост меню -> клиент)
 }
 
 M.mem = {} -- fallback, если cfg API недоступен
